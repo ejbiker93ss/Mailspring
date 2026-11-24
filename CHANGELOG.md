@@ -1,5 +1,9 @@
 # SummerMail Changelog
 
+## 1.23.112 (11/24/2026)
+
+- Detect inline attachment types from the file when SmarterMail drafts have no saved content type. Previously queued drafts can resume.
+
 ## 1.23.110 (11/17/2026)
 
 - Set timeouts on SmarterMail API requests, prioritize queued sends, and refresh expired sessions during attachment uploads. If delivery cannot be confirmed, keep the draft editable and prompt the sender to check Sent before retrying.
