@@ -18,6 +18,7 @@ import { DestroyDraftTask } from '../tasks/destroy-draft-task';
 import { Composer as ComposerExtensionRegistry } from '../../registries/extension-registry';
 import QuotedHTMLTransformer from '../../services/quoted-html-transformer';
 import { SyncbackDraftTask } from '../tasks/syncback-draft-task';
+import { Task } from '../tasks/task';
 
 export type MessageWithEditorState = Message & { bodyEditorState: any };
 
@@ -197,6 +198,7 @@ export class DraftEditingSession extends SummerMailStore {
   _destroyed = false;
   _mountedEditor: Editor | null = null;
   _pendingAttachmentWork = new Set<Promise<void>>();
+  private _movingDraft = false;
 
   headerMessageId: string;
   changes = new DraftChangeSet({
@@ -280,6 +282,10 @@ export class DraftEditingSession extends SummerMailStore {
 
   hasPendingAttachmentWork() {
     return this._pendingAttachmentWork.size > 0;
+  }
+
+  hasPendingAccountChange() {
+    return this._movingDraft;
   }
 
   validateDraftForSending() {
@@ -424,50 +430,74 @@ export class DraftEditingSession extends SummerMailStore {
       );
     }
 
-    if (account.id !== draft.accountId) {
-      // Create a new draft in the new account (with a new ID).
-      // Because we use the headerMessageId /exclusively/ as the
-      // identifier we'll be fine.
-      //
-      // Then destroy the old one, since it may be synced to the server
-      // and require cleanup!
-      //
-      const create = new SyncbackDraftTask({
-        headerMessageId: draft.headerMessageId,
-        draft: new Message({
-          from: draft.from,
-          version: 0,
-          to: draft.to,
-          cc: draft.cc,
-          bcc: draft.bcc,
-          body: draft.body,
-          files: draft.files,
-          replyTo: draft.replyTo,
-          subject: draft.subject,
-          // Carry over plugin metadata (open/link tracking, send-later) so toggles the
-          // user enabled aren't silently reset when the draft moves between accounts.
-          pluginMetadata: draft.pluginMetadata,
-          headerMessageId: draft.headerMessageId,
-          accountId: account.id,
-          unread: false,
-          starred: false,
-          draft: true,
-        }),
-      });
+    if (account.id !== draft.accountId || this.hasPendingAccountChange()) {
+      if (!this.changes.isDirty()) {
+        this.changes.add({ from: draft.from });
+      }
+      await this.changes.commit();
+    }
+    return this;
+  }
 
-      const destroy =
-        draft.id &&
-        new DestroyDraftTask({
-          messageIds: [draft.id],
-          accountId: draft.accountId,
-        });
-
-      Actions.queueTask(create);
-      await TaskQueue.waitForPerformLocal(create);
-      if (destroy) Actions.queueTask(destroy);
+  private async saveDraftInAccount(draft: Message, accountId: string) {
+    const destination = { headerMessageId: draft.headerMessageId, accountId, draft: true };
+    const existing = await DatabaseStore.findBy<Message>(Message, destination);
+    const task = new SyncbackDraftTask({
+      draft: new Message({
+        id: existing?.id,
+        version: existing?.version ?? 0,
+        from: draft.from,
+        to: draft.to,
+        cc: draft.cc,
+        bcc: draft.bcc,
+        body: draft.body,
+        plaintext: draft.plaintext,
+        files: draft.files,
+        replyTo: draft.replyTo,
+        subject: draft.subject,
+        pluginMetadata: draft.pluginMetadata,
+        ...destination,
+        pristine: false,
+        unread: false,
+        starred: false,
+      }),
+    });
+    Actions.queueTask(task);
+    const completed = await TaskQueue.waitForPerformLocal(task);
+    if (completed.error || completed.status === Task.Status.Cancelled) {
+      throw new Error('Could not save the draft in the selected account.');
+    }
+    const saved = await DatabaseStore.findBy<Message>(Message, destination);
+    if (!saved) {
+      throw new Error('The draft was not found in the selected account after saving.');
     }
 
-    return this;
+    // Keep edits made while the save was in flight. Only the persisted identity
+    // and account-specific fields come from the destination row.
+    this._draft = Object.assign(fastCloneDraft(this._draft), {
+      id: saved.id,
+      accountId: saved.accountId,
+      version: saved.version,
+      folder: saved.folder,
+      threadId: saved.threadId,
+      replyToHeaderMessageId: saved.replyToHeaderMessageId,
+      replyToMessageId: saved.replyToMessageId,
+      forwardedHeaderMessageId: saved.forwardedHeaderMessageId,
+    });
+    this.trigger();
+
+    if (draft.id) {
+      const destroy = new DestroyDraftTask({ messageIds: [draft.id], accountId: draft.accountId });
+      Actions.queueTask(destroy);
+      const removed = await TaskQueue.waitForPerformLocal(destroy);
+      if (removed.error || removed.status === Task.Status.Cancelled) {
+        AppEnv.showErrorDialog(
+          localized(
+            'The draft was saved in the new account, but the original copy could not be removed.'
+          )
+        );
+      }
+    }
   }
 
   _onDraftChanged = (change) => {
@@ -489,7 +519,12 @@ export class DraftEditingSession extends SummerMailStore {
     }
 
     const nextDraft = change.objects
-      .filter((obj) => obj.headerMessageId === this._draft.headerMessageId)
+      .filter(
+        (obj) =>
+          obj.headerMessageId === this._draft.headerMessageId &&
+          obj.accountId === this._draft.accountId &&
+          (!this._draft.id || (obj.id === this._draft.id && obj.version >= this._draft.version))
+      )
       .pop();
 
     if (!nextDraft) {
@@ -524,7 +559,19 @@ export class DraftEditingSession extends SummerMailStore {
     if (this._destroyed || !this._draft) {
       return;
     }
-    const task = new SyncbackDraftTask({ draft: this._draft });
+    const draft = this._draft.clone();
+    const from = draft.from[0];
+    const account = from && AccountStore.accountForEmail(from.email);
+    if (account && account.id !== draft.accountId) {
+      this._movingDraft = true;
+      try {
+        await this.saveDraftInAccount(draft, account.id);
+      } finally {
+        this._movingDraft = false;
+      }
+      return;
+    }
+    const task = new SyncbackDraftTask({ draft });
     Actions.queueTask(task);
     await TaskQueue.waitForPerformLocal(task);
   }

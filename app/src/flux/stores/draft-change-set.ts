@@ -87,7 +87,10 @@ export class DraftChangeSet extends EventEmitter {
     }
     this.clearDelayedCommit();
     this._timerStarted = now;
-    this._timer = setTimeout(() => this.commit(), SaveAfterIdleMSec);
+    this._timer = setTimeout(
+      () => this.commit().catch((error) => AppEnv.reportError(error)),
+      SaveAfterIdleMSec
+    );
   }
 
   /*
@@ -98,16 +101,20 @@ export class DraftChangeSet extends EventEmitter {
     We may not need to save again, but we need to block until that save completes.
   */
   async commit() {
-    if (this._commitPromise) {
+    while (this._commitPromise) {
       await this._commitPromise;
     }
 
     if (this.dirtyFields().length > 0) {
       this.clearDelayedCommit();
-      this._lastCommitTime = performance.now();
+      const savingAt = performance.now();
       this._commitPromise = this.callbacks.onCommit();
-      await this._commitPromise;
-      this._commitPromise = null;
+      try {
+        await this._commitPromise;
+        this._lastCommitTime = savingAt;
+      } finally {
+        this._commitPromise = null;
+      }
     }
   }
 }

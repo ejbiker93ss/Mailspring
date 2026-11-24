@@ -1,5 +1,9 @@
 # SummerMail Changelog
 
+## 1.23.113 (11/24/2026)
+
+- Reopen saved drafts with their original contents and selected sender. Preserve edits when moving a draft between accounts.
+
 ## 1.23.112 (11/24/2026)
 
 - Detect inline attachment types from the file when SmarterMail drafts have no saved content type. Previously queued drafts can resume.

@@ -139,27 +139,27 @@ class DraftStore extends SummerMailStore {
 
   _onBeforeUnload = (readyToUnload: () => void) => {
     const promises = [];
-    let waitingForAttachments = false;
+    let waitingForDraftWork = false;
 
     // Normally we'd just append all promises, even the ones already
     // fulfilled (nothing to save), but in this case we only want to
     // block window closing if we have to do real work. Calling
     // window.close() within on onbeforeunload could do weird things.
     Object.values(this._draftSessions).forEach((session) => {
-      if (session.hasPendingAttachmentWork()) {
-        waitingForAttachments = true;
+      if (session.hasPendingAttachmentWork() || session.hasPendingAccountChange()) {
+        waitingForDraftWork = true;
         promises.push(
           session.waitForPendingAttachmentWork().then(async () => {
             const completedDraft = session.draft();
-            if (!completedDraft || !completedDraft.id) return;
-            if (completedDraft.pristine && !AppEnv.isMainWindow()) {
+            if (!completedDraft) return;
+            if (completedDraft.id && completedDraft.pristine && !AppEnv.isMainWindow()) {
               Actions.queueTask(
                 new DestroyDraftTask({
                   messageIds: [completedDraft.id],
                   accountId: completedDraft.accountId,
                 })
               );
-            } else if (session.changes.isDirty()) {
+            } else {
               await session.changes.commit();
             }
           })
@@ -199,16 +199,21 @@ class DraftStore extends SummerMailStore {
       // Ordinary draft writes should not hold window closing for more than 700ms.
       // We may not be able to save the draft once the main window has closed
       // and the mailsync bridge is unavailable, don't want to hang forever.
-      // Pasted files are different: closing early would irreversibly discard user
-      // content, so keep the renderer alive until the local file copy completes.
-      if (!waitingForAttachments) {
+      // Keep the renderer alive while pasted files are copied or the draft is
+      // moving between accounts so that it can finish saving those edits.
+      if (!waitingForDraftWork) {
         setTimeout(() => {
           if (done) done();
         }, 700);
       }
-      Promise.all(promises).then(() => {
-        if (done) done();
-      });
+      Promise.all(promises).then(
+        () => {
+          if (done) done();
+        },
+        (error) => {
+          AppEnv.reportError(error);
+        }
+      );
       return false;
     }
 
@@ -556,16 +561,55 @@ class DraftStore extends SummerMailStore {
     await this._onPopoutDraft(headerMessageId, { newDraft: true });
   };
 
-  _onPopoutDraft = async (headerMessageId: string, options: { newDraft?: boolean } = {}) => {
+  _onPopoutDraft = async (
+    headerMessageId: string,
+    {
+      draftId,
+      ...options
+    }: {
+      draftId?: string;
+      newDraft?: boolean;
+      errorMessage?: string;
+      errorDetail?: string;
+    } = {}
+  ) => {
     if (headerMessageId == null) {
       throw new Error('DraftStore::onPopoutDraftId - You must provide a headerMessageId');
     }
 
-    const session = await this.sessionForClientId(headerMessageId);
-    if (!session.draft()) return;
+    let draft: Message;
+    try {
+      const session = this._draftSessions[headerMessageId];
+      if (session && (!draftId || session.draft()?.id === draftId)) {
+        await session.waitForPendingAttachmentWork();
+        await session.changes.commit();
+      }
 
-    await session.changes.commit();
-    const draftJSON = session.draft().toJSON();
+      if (draftId) {
+        draft = await DatabaseStore.findBy<Message>(Message, {
+          id: draftId,
+          headerMessageId,
+          draft: true,
+        }).include(Message.attributes.body);
+      }
+      // The row may have moved to another account since the list last refreshed.
+      if (!draft) {
+        draft = await DatabaseStore.findBy<Message>(Message, {
+          headerMessageId,
+          draft: true,
+        }).include(Message.attributes.body);
+      }
+      if (!draft && !draftId) {
+        draft = (await this.sessionForClientId(headerMessageId)).draft();
+      }
+    } catch (error) {
+      AppEnv.reportError(error);
+    }
+    if (!draft) {
+      AppEnv.showErrorDialog(localized('Could not open the draft.'));
+      return;
+    }
+    const draftJSON = draft.toJSON();
 
     // Since we pass a windowKey, if the popout composer draft already
     // exists we'll simply show that one instead of spawning a whole new
@@ -574,7 +618,7 @@ class DraftStore extends SummerMailStore {
       hidden: true, // We manually show in ComposerWithWindowProps::onDraftReady
       windowType: 'composer',
       windowKey: `composer-${headerMessageId}`,
-      windowProps: Object.assign(options, { headerMessageId, draftJSON }),
+      windowProps: { ...options, headerMessageId, draftJSON },
       title: options.newDraft ? localized('New Message') : localized('Message'),
     });
   };
@@ -715,7 +759,17 @@ class DraftStore extends SummerMailStore {
 
     // move the draft to another account if necessary to match the from: field
     const accountIdBeforeEnsure = session.draft()?.accountId;
-    await session.ensureCorrectAccount();
+    try {
+      if (session.draft()) {
+        await session.ensureCorrectAccount();
+      }
+    } catch (error) {
+      this._draftsSending[headerMessageId] = false;
+      this.trigger({ headerMessageId });
+      AppEnv.reportError(error);
+      AppEnv.showErrorDialog(localized('Could not save the draft. Please try again.'));
+      return;
+    }
     diagnostics.ensureCorrectAccountChangedAccount =
       session.draft()?.accountId !== accountIdBeforeEnsure;
     diagnostics.draftIdAfterEnsure = session.draft()?.id;
@@ -746,15 +800,24 @@ class DraftStore extends SummerMailStore {
 
     diagnostics.dirtyFieldsBeforeCommit = session.changes.dirtyFields();
     diagnostics.commitPromiseInFlight = !!(session.changes as any)._commitPromise;
-    await session.changes.commit();
+    try {
+      await session.changes.commit();
+    } catch (error) {
+      this._draftsSending[headerMessageId] = false;
+      this.trigger({ headerMessageId });
+      AppEnv.reportError(error);
+      AppEnv.showErrorDialog(localized('Could not save the draft. Please try again.'));
+      return;
+    }
     diagnostics.dirtyFieldsAfterCommit = session.changes.dirtyFields();
-    await session.teardown();
 
     // ensureCorrectAccount / commit may assign this draft a new ID. To move forward
     // we need to have the final object with it's final ID.
-    draft = await DatabaseStore.findBy<Message>(Message, { headerMessageId, draft: true }).include(
-      Message.attributes.body
-    );
+    draft = await DatabaseStore.findBy<Message>(Message, {
+      headerMessageId,
+      accountId: session.draft().accountId,
+      draft: true,
+    }).include(Message.attributes.body);
     if (!draft) {
       this._draftsSending[headerMessageId] = false;
       this.trigger({ headerMessageId });

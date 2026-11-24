@@ -23,24 +23,37 @@ export default class AccountContactField extends React.Component<AccountContactF
   static displayName = 'AccountContactField';
 
   _dropdownComponent: ButtonDropdown;
+  _selection = 0;
 
   _onChooseContact = async (contact: Contact) => {
-    const { draft, session, onChange } = this.props;
-    const { autoaddress } = AccountStore.accountForEmail(contact.email);
+    const selection = ++this._selection;
+    const { session, onChange } = this.props;
+    this._dropdownComponent?.toggleDropdown();
+    try {
+      const { autoaddress } = AccountStore.accountForEmail(contact.email);
+      const parsed = await ContactStore.parseContactsInString(autoaddress.value);
+      if (selection !== this._selection || session !== this.props.session) return;
 
-    const existing = [...draft.to, ...draft.cc, ...draft.bcc].map((c) => c.email);
-    let autocontacts = await ContactStore.parseContactsInString(autoaddress.value);
-    autocontacts = autocontacts.filter((c) => !existing.includes(c.email));
-
-    this._dropdownComponent.toggleDropdown();
-
-    onChange({
-      from: [contact],
-      cc: [...draft.cc].concat(autoaddress.type === 'cc' ? autocontacts : []),
-      bcc: [...draft.bcc].concat(autoaddress.type === 'bcc' ? autocontacts : []),
-    });
-    session.ensureCorrectAccount();
+      const draft = session.draft();
+      const existing = [...draft.to, ...draft.cc, ...draft.bcc].map((c) => c.email);
+      const autocontacts = parsed.filter((c) => !existing.includes(c.email));
+      onChange({
+        from: [contact],
+        cc: [...draft.cc].concat(autoaddress.type === 'cc' ? autocontacts : []),
+        bcc: [...draft.bcc].concat(autoaddress.type === 'bcc' ? autocontacts : []),
+      });
+      await session.ensureCorrectAccount();
+    } catch (error) {
+      AppEnv.reportError(error);
+      if (selection === this._selection) {
+        AppEnv.showErrorDialog(localized('Could not save the draft. Please try again.'));
+      }
+    }
   };
+
+  componentWillUnmount() {
+    this._selection++;
+  }
 
   _renderAccountSelector() {
     if (!this.props.value) {

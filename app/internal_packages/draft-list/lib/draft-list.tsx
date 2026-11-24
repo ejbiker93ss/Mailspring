@@ -53,7 +53,7 @@ class DraftList extends React.Component {
 
   _onDoubleClick = (draft: Message) => {
     if (!(draft as any).uploadTaskId) {
-      Actions.composePopoutDraft(draft.headerMessageId);
+      Actions.composePopoutDraft(draft.headerMessageId, { draftId: draft.id });
     }
   };
 
