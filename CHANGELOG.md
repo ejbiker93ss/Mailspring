@@ -1,5 +1,9 @@
 # SummerMail Changelog
 
+## 1.23.114 (11/30/2026)
+
+- Keep CalDAV calendar sync running when a downloaded event matches an existing local event ID.
+
 ## 1.23.113 (11/24/2026)
 
 - Reopen saved drafts with their original contents and selected sender. Preserve edits when moving a draft between accounts.
