@@ -1,5 +1,10 @@
 # SummerMail Changelog
 
+## 1.23.115 (12/2/2026)
+
+- Restore missing recipient headers when opening cached SmarterMail messages in Sent Items.
+- Add Send Again and exact-address search to the conversation list context menu.
+
 ## 1.23.114 (11/30/2026)
 
 - Keep CalDAV calendar sync running when a downloaded event matches an existing local event ID.

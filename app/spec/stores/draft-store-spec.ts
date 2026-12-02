@@ -21,6 +21,52 @@ class TestExtension extends ComposerExtension {
   }
 }
 
+describe('DraftStore Send Again', () => {
+  it('waits for the body and attachment metadata before duplicating unopened mail', async () => {
+    const thread = new Thread({ id: 'thread-1' });
+    const message = new Message({ id: 'outgoing', body: null, smHasAttachments: true });
+    const incomplete = new Message({
+      id: message.id,
+      body: 'Original body',
+      smHasAttachments: true,
+    });
+    const loaded = incomplete.clone();
+    loaded.smAttachmentHydratedV1 = true;
+    const draft = new Message({ id: 'draft-1' });
+    const unlisten = jasmine.createSpy('unlisten');
+    let onChange: (change: { objectClass: string; objects: Message[] }) => Promise<void>;
+    spyOn(DatabaseStore, 'listen').andCallFake((callback) => {
+      onChange = callback;
+      return unlisten;
+    });
+    const include = jasmine.createSpy('include').andReturn(Promise.resolve(incomplete));
+    spyOn(DatabaseStore, 'find').andReturn({ include });
+    spyOn(DraftFactory, 'createDraftForSendAgain').andReturn(Promise.resolve(draft));
+    spyOn(DraftStore, '_finalizeAndPersistNewMessage');
+    const fetching = new Promise<void>((resolve) => {
+      spyOn(Actions, 'fetchBodies').andCallFake(() => resolve());
+    });
+
+    const sendingAgain = DraftStore._onComposeSendAgain({ thread, message });
+    await fetching;
+    expect(Actions.fetchBodies).toHaveBeenCalledWith([message]);
+
+    const change = { objectClass: Message.name, objects: [incomplete] };
+    await onChange(change);
+    expect(DraftFactory.createDraftForSendAgain).not.toHaveBeenCalled();
+
+    include.andReturn(Promise.resolve(loaded));
+    await onChange(change);
+    await sendingAgain;
+    expect(DraftFactory.createDraftForSendAgain).toHaveBeenCalledWith(loaded);
+    expect(DraftStore._finalizeAndPersistNewMessage).toHaveBeenCalledWith(draft, {
+      popout: true,
+      prepareNewDraft: false,
+    });
+    expect(unlisten).toHaveBeenCalled();
+  });
+});
+
 xdescribe('DraftStore', function draftStore() {
   beforeEach(() => {
     this.fakeThread = new Thread({ id: 'fake-thread', headerMessageId: 'fake-thread' });

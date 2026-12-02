@@ -466,6 +466,15 @@ class _MessageStore extends SummerMailStore {
       return false;
     }
 
+    if (
+      message.folder?.role === 'sent' &&
+      !message.to.length &&
+      !message.cc.length &&
+      !message.bcc.length
+    ) {
+      return true;
+    }
+
     // Repair escaped HTML and lone MIME delimiters through native recovery.
     // Its existing attempt timestamp bounds both kinds of malformed bodies.
     const body = (message.body || '').trim();

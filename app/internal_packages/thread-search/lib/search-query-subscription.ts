@@ -15,6 +15,7 @@ import { MailSortField, threadSortSQL } from '../../../src/services/mail-sort';
 import { queryWithThreadListOptions } from '../../thread-list/lib/thread-list-query-options';
 import {
   FromQueryExpression,
+  OrQueryExpression,
   QueryExpression,
   ToQueryExpression,
 } from '../../../src/services/search/search-query-ast';
@@ -26,7 +27,7 @@ type RankedSearchResult = {
 };
 
 type AddressOperator = {
-  field: 'from' | 'to';
+  paths: readonly string[];
   value: string;
   exactEmail: boolean;
 };
@@ -59,6 +60,21 @@ class RankedIdSortOrder {
 }
 
 function addressOperator(ast: QueryExpression): AddressOperator | null {
+  if (ast instanceof OrQueryExpression) {
+    const { e1, e2 } = ast;
+    const from = e1 instanceof FromQueryExpression ? e1 : e2;
+    const to = e1 instanceof ToQueryExpression ? e1 : e2;
+    if (!(from instanceof FromQueryExpression) || !(to instanceof ToQueryExpression)) {
+      return null;
+    }
+    const sender = addressOperator(from);
+    const recipient = addressOperator(to);
+    if (!sender?.exactEmail || sender.value !== recipient?.value) {
+      return null;
+    }
+    return { ...sender, paths: [...sender.paths, ...recipient.paths] };
+  }
+
   if (!(ast instanceof FromQueryExpression) && !(ast instanceof ToQueryExpression)) {
     return null;
   }
@@ -67,15 +83,14 @@ function addressOperator(ast: QueryExpression): AddressOperator | null {
     return null;
   }
   return {
-    field: ast instanceof FromQueryExpression ? 'from' : 'to',
+    paths: ast instanceof FromQueryExpression ? ['from'] : ['to', 'cc', 'bcc'],
     value,
     exactEmail: value.includes('@'),
   };
 }
 
 function jsonAddressMatchSQL(messageAlias: string, operator: AddressOperator) {
-  const paths = operator.field === 'from' ? ['from'] : ['to', 'cc', 'bcc'];
-  return `(${paths
+  return `(${operator.paths
     .map((path) => {
       const participantMatch = operator.exactEmail
         ? `lower(json_extract(address.value, '$.email')) = ?`
@@ -86,9 +101,8 @@ function jsonAddressMatchSQL(messageAlias: string, operator: AddressOperator) {
 }
 
 function addressValues(operator: AddressOperator) {
-  const pathCount = operator.field === 'from' ? 1 : 3;
   const valuesPerPath = operator.exactEmail ? 1 : 2;
-  return Array(pathCount * valuesPerPath).fill(operator.value);
+  return Array(operator.paths.length * valuesPerPath).fill(operator.value);
 }
 
 export class SearchQuerySubscription extends MutableQuerySubscription<Thread> {

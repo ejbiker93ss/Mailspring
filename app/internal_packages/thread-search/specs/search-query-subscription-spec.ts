@@ -116,6 +116,25 @@ describe('SearchQuerySubscription matching messages', () => {
     expect(values.filter((value) => value === 'kent').length).toBe(18);
   });
 
+  it('looks up the same exact email across sender and recipient fields', async () => {
+    const subscription = Object.create(SearchQuerySubscription.prototype);
+    subscription._accountIds = [];
+
+    const querySpy = (DatabaseStore as any)._query as jasmine.Spy;
+    querySpy.andReturn(Promise.resolve([]));
+
+    await subscription._rankedSearchResults(
+      SearchQueryParser.parse('from:"CONTACT@example.com" OR to:"contact@example.com"')
+    );
+
+    const [rankSQL, values] = querySpy.calls[0].args;
+    for (const path of ['from', 'to', 'cc', 'bcc']) {
+      expect(rankSQL).toContain(`json_each(strictMessage.data, '$.${path}')`);
+    }
+    expect(rankSQL).toContain("lower(json_extract(address.value, '$.email')) = ?");
+    expect(values.filter((value) => value === 'contact@example.com').length).toBe(12);
+  });
+
   it('sorts comparable matches newest-first while preserving stronger relevance bands', async () => {
     const subscription = Object.create(SearchQuerySubscription.prototype);
     subscription._accountIds = ['account-1'];

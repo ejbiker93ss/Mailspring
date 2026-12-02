@@ -7,6 +7,7 @@ import {
   insertSelectionQuote,
 } from '../../services/selection-quote';
 import DraftFactory, { ReplyType, ReplyBehavior } from './draft-factory';
+import { AccountStore } from './account-store';
 import DatabaseStore from './database-store';
 import { SendActionsStore } from './send-actions-store';
 import FocusedContentStore from './focused-content-store';
@@ -36,6 +37,24 @@ interface IThreadMessageModelOrId {
 }
 
 const { DefaultSendActionKey } = SendActionsStore;
+const SendAgainSourceTimeoutMs = 10_000;
+
+function canDuplicateMessage(message: Message) {
+  if (message.body == null || (message.smHasAttachments && !message.smAttachmentHydratedV1)) {
+    return false;
+  }
+  if (
+    message.folder?.role !== 'sent' ||
+    message.to.length ||
+    message.cc.length ||
+    message.bcc.length
+  ) {
+    return true;
+  }
+  const account = AccountStore.accountForId(message.accountId);
+  return account?.provider !== 'smartermail' || !account.settings?.smartermail_server;
+}
+
 /*
 Public: DraftStore responds to Actions that interact with Drafts and exposes
 public getter methods to return Draft objects and sessions.
@@ -404,12 +423,53 @@ class DraftStore extends SummerMailStore {
     const resolved = await this._modelifyContext({ thread, threadId, message, messageId });
     if (!resolved.message) return;
 
-    const draft = await DraftFactory.createDraftForSendAgain(resolved.message);
+    // A message selected from the list may never have been opened. Load the
+    // original before duplicating it so a cache miss cannot produce an empty draft.
+    const source = await this._loadSendAgainSource(resolved.message);
+    if (!source) {
+      AppEnv.showErrorDialog(
+        localized('Could not retrieve the original message. Please try again.')
+      );
+      return;
+    }
+
+    const draft = await DraftFactory.createDraftForSendAgain(source);
     return this._finalizeAndPersistNewMessage(draft, {
       popout: true,
       prepareNewDraft: false,
     });
   };
+
+  private _loadSendAgainSource(message: Message): Promise<Message | null> {
+    if (canDuplicateMessage(message)) return Promise.resolve(message);
+
+    return new Promise((resolve) => {
+      const finish = (source: Message | null) => {
+        clearTimeout(timeout);
+        unlisten();
+        resolve(source);
+      };
+      const timeout = setTimeout(() => finish(null), SendAgainSourceTimeoutMs);
+      const unlisten = DatabaseStore.listen(async (change) => {
+        if (
+          change.objectClass !== Message.name ||
+          !change.objects.some((obj) => obj.id === message.id)
+        ) {
+          return;
+        }
+        try {
+          const source = await DatabaseStore.find<Message>(Message, message.id).include(
+            Message.attributes.body
+          );
+          if (source && canDuplicateMessage(source)) finish(source);
+        } catch (error) {
+          console.error('Could not load message for Send Again', error);
+          finish(null);
+        }
+      });
+      Actions.fetchBodies([message]);
+    });
+  }
 
   _onComposeAndSendForward = async ({
     thread,

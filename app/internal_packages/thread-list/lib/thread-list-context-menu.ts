@@ -36,13 +36,14 @@ export default class ThreadListContextMenu {
         return Promise.all<TemplateItem>([
           this.openInNewTabItem(),
           { type: 'separator' },
-          this.findWithFrom(),
+          this.findWithAddress(),
           this.findWithSubject(),
           { type: 'separator' },
           this.replyItem(),
           this.replyAllItem(),
           this.forwardItem(),
           this.forwardAsAttachmentItem(),
+          this.sendAgainItem(),
           { type: 'separator' },
           this.archiveItem(),
           this.markAsReadItem(),
@@ -76,20 +77,24 @@ export default class ThreadListContextMenu {
     };
   }
 
-  findWithFrom(): TemplateItem | null {
+  findWithAddress(): TemplateItem | null {
     if (this.threadIds.length !== 1 || !this.threads[0]) {
       return null;
     }
-    const first = this.threads[0];
-    const from = first.participants.find((p) => !p.isMe()) || first.participants[0];
-    if (!from) {
+    const participants = this.threads[0].participants.filter((participant) =>
+      participant.email?.trim()
+    );
+    const contact = participants.find((participant) => !participant.isMe()) || participants[0];
+    if (!contact) {
       return null;
     }
 
+    const email = contact.email.trim();
+    const term = `"${email.replace(/"/g, '')}"`;
     return {
-      label: localized(`Search for`) + ' ' + from.email,
+      label: localized('Search emails with %@', email),
       click: () => {
-        Actions.searchQuerySubmitted(`"${from.email.replace('"', '""')}"`);
+        Actions.searchQuerySubmitted(`from:${term} OR to:${term}`);
       },
     };
   }
@@ -223,6 +228,25 @@ export default class ThreadListContextMenu {
           },
         });
       },
+    };
+  }
+
+  async sendAgainItem(): Promise<TemplateItem | null> {
+    const thread = this.threads[0];
+    if (this.threadIds.length !== 1 || !thread?.folders.some((folder) => folder.role === 'sent')) {
+      return null;
+    }
+
+    const messages = await DatabaseStore.findAll<Message>(Message, {
+      threadId: thread.id,
+      draft: false,
+    }).order(Message.attributes.date.descending());
+    const sent = messages.find((message) => message.folder?.role === 'sent' && !message.isHidden());
+    if (!sent) return null;
+
+    return {
+      label: localized('Send Again'),
+      click: () => Actions.composeSendAgain({ threadId: thread.id, messageId: sent.id }),
     };
   }
 

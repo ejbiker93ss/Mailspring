@@ -97,6 +97,33 @@ describe('MessageStore', function () {
       expect(Actions.fetchBodies).toHaveBeenCalledWith([escaped]);
     });
 
+    it('refetches cached sent mail with missing recipients after the cooldown', function () {
+      const sent = new Message({
+        id: 'sent',
+        folder: new Folder({ role: 'sent' }),
+        body: 'Already cached',
+        smHtmlRepairAttempt: Date.now() / 1000,
+      });
+      const addressed = new Message({}).fromJSON({
+        id: 'addressed',
+        folder: { role: 'sent' },
+        cc: [{ email: 'recipient@example.com' }],
+      });
+      addressed.body = sent.body;
+      const inbox = new Message({
+        id: 'inbox',
+        body: sent.body,
+        folder: new Folder({ role: 'inbox' }),
+      });
+
+      MessageStore._fetchMissingBodies([sent, addressed, inbox]);
+      expect(Actions.fetchBodies).not.toHaveBeenCalled();
+
+      sent.smHtmlRepairAttempt -= 16 * 60;
+      MessageStore._fetchMissingBodies([sent, addressed, inbox]);
+      expect(Actions.fetchBodies).toHaveBeenCalledWith([sent]);
+    });
+
     it('repairs bare hexadecimal MIME boundaries and bounds failed retries', function () {
       const boundary = new Message({ id: 'boundary', body: '0000000000009ba7be065df4973d--' });
       const legacy = new Message({ id: 'legacy', body: '_006_example_boundary--' });
