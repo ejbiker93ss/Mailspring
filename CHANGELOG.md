@@ -1,5 +1,10 @@
 # SummerMail Changelog
 
+## 1.23.116 (12/3/2026)
+
+- Show a reply, a proposal, or a retryable error when Ask SummerMail finishes.
+- Allow selecting and copying Ask SummerMail replies.
+
 ## 1.23.115 (12/2/2026)
 
 - Restore missing recipient headers when opening cached SmarterMail messages in Sent Items.

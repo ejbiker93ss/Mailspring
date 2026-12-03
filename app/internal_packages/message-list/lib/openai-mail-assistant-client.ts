@@ -8,6 +8,7 @@ import {
 import { buildMailAssistantInstructions } from './mail-assistant-system-prompt';
 import { linkMailAssistantEmailReferences } from './mail-assistant-email-links';
 import { MailAssistantProvider } from './ai-provider-settings';
+import { localized } from 'summermail-exports';
 
 export interface AssistantChatMessage {
   role: 'user' | 'assistant';
@@ -40,6 +41,8 @@ export interface AssistantAttachment {
 
 export const MAX_SENT_TURNS = 20;
 const MAX_TURN_CHARS = 8000;
+const REQUEST_TIMEOUT_MS = 60_000;
+const MAX_MAIL_LOOKUP_ROUNDS = 6;
 
 export function buildAssistantRequestMessages(messages: AssistantChatMessage[]) {
   return messages
@@ -310,18 +313,22 @@ function openAICompatiblePayload(payload: Record<string, any>) {
     if (item.type === 'function_call_output') {
       messages.push({ role: 'tool', tool_call_id: item.call_id, content: item.output });
     } else if (item.type === 'function_call') {
-      messages.push({
-        role: 'assistant',
-        content: null,
-        ...(item.reasoning_content ? { reasoning_content: item.reasoning_content } : {}),
-        tool_calls: [
-          {
-            id: item.call_id,
-            type: 'function',
-            function: { name: item.name, arguments: item.arguments },
-          },
-        ],
-      });
+      const previous = messages[messages.length - 1];
+      const call = {
+        id: item.call_id,
+        type: 'function',
+        function: { name: item.name, arguments: item.arguments },
+      };
+      if (previous?.tool_calls) {
+        previous.tool_calls.push(call);
+      } else {
+        messages.push({
+          role: 'assistant',
+          content: null,
+          ...(item.reasoning_content ? { reasoning_content: item.reasoning_content } : {}),
+          tool_calls: [call],
+        });
+      }
     } else if (item.role) {
       messages.push({ role: item.role, content: inputText(item.content) });
     }
@@ -510,6 +517,12 @@ function requestJSON(
       (response) => {
         let raw = '';
         response.setEncoding('utf8');
+        response.on('error', reject);
+        response.on('close', () => {
+          if (!response.complete) {
+            reject(new Error(localized('The AI connection closed before the reply finished.')));
+          }
+        });
         response.on('data', (chunk) => (raw += chunk));
         response.on('end', () => {
           let parsed: any;
@@ -531,12 +544,20 @@ function requestJSON(
             );
             return;
           }
-          resolve(normalizedResponse(provider, parsed));
+          try {
+            resolve(normalizedResponse(provider, parsed));
+          } catch {
+            reject(new Error(localized('The AI provider returned an unreadable reply.')));
+          }
         });
       }
     );
 
-    request.setTimeout(60000, () => request.destroy(new Error('OpenAI request timed out.')));
+    const deadline = setTimeout(
+      () => request.destroy(new Error(localized('The AI provider took too long to respond.'))),
+      REQUEST_TIMEOUT_MS
+    );
+    request.on('close', () => clearTimeout(deadline));
     request.on('error', reject);
     if (signal) {
       const abort = () => request.destroy(new Error('Request stopped.'));
@@ -653,29 +674,53 @@ export async function askMailAssistant(options: {
   const knownFolders = new Map<string, any>();
   const hydrationBudget = { remaining: 12 };
 
-  for (let round = 0; round < 6; round++) {
-    if (options.signal && options.signal.aborted) throw new Error('Request stopped.');
+  for (let round = 0; round <= MAX_MAIL_LOOKUP_ROUNDS; round++) {
+    if (options.signal?.aborted) throw new Error('Request stopped.');
+    const finalRound = round === MAX_MAIL_LOOKUP_ROUNDS;
     response = await requestJSON(
       options.apiKey,
       {
         model: options.model,
         store: false,
-        instructions: scopedInstructions,
+        instructions: finalRound
+          ? `${scopedInstructions} The mail lookup limit has been reached. Use the results already available to answer or propose only verified actions. Say what you could not verify.`
+          : scopedInstructions,
         input,
-        tools: options.supportsTools === false ? undefined : TOOLS,
+        tools:
+          options.supportsTools === false
+            ? undefined
+            : finalRound
+              ? TOOLS.filter((tool) => !isMailboxReadTool(tool.name))
+              : TOOLS,
       },
       options.signal,
       options.provider,
       options.endpoint
     );
 
-    const readCalls = (response.output || []).filter(
-      (item) => item.type === 'function_call' && isMailboxReadTool(item.name)
-    );
-    if (!readCalls.length) break;
+    if (response.status === 'failed' || response.status === 'incomplete') {
+      throw new Error(
+        localized('The AI provider did not finish the reply. Try again or narrow your request.')
+      );
+    }
+    const calls = (response.output || []).filter((item) => item.type === 'function_call');
+    if (!calls.some((item) => isMailboxReadTool(item.name))) break;
+    if (finalRound) {
+      throw new Error(
+        localized('The assistant reached its mail lookup limit. Try narrowing your request.')
+      );
+    }
 
     const outputs = await Promise.all(
-      readCalls.map(async (item) => {
+      calls.map(async (item) => {
+        const result = { type: 'function_call_output', call_id: item.call_id, name: item.name };
+        if (!isMailboxReadTool(item.name)) {
+          return {
+            ...result,
+            output:
+              'Not executed. Finish your mail lookups, then propose the action again for user review if needed.',
+          };
+        }
         let output: string;
         try {
           const args = JSON.parse(item.arguments || '{}');
@@ -713,12 +758,7 @@ export async function askMailAssistant(options: {
         } catch (error) {
           output = JSON.stringify({ error: error.message || String(error) });
         }
-        return {
-          type: 'function_call_output',
-          call_id: item.call_id,
-          name: item.name,
-          output: output.slice(0, 60000),
-        };
+        return { ...result, output: output.slice(0, 60000) };
       })
     );
     input = [...input, ...(response.output || []), ...outputs];
@@ -775,5 +815,10 @@ export async function askMailAssistant(options: {
     })
     .filter(Boolean);
 
+  if (!text && !toolCalls.length) {
+    throw new Error(
+      localized('The AI provider returned no reply. Try again or rephrase your request.')
+    );
+  }
   return { text, toolCalls };
 }

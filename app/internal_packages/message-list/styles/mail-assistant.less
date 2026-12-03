@@ -225,6 +225,7 @@
 }
 
 .mail-assistant-message {
+  user-select: text;
   max-width: 91%;
   margin: 0 0 11px;
   padding: 10px 12px;
@@ -245,6 +246,23 @@
   &.error {
     color: @color-error;
     border-color: fade(@color-error, 35%);
+  }
+}
+
+.mail-assistant-reply-actions {
+  margin-top: 8px;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: @text-color-subtle;
+  user-select: none;
+
+  .btn {
+    min-height: 24px;
+    padding: 2px 7px;
+    font-size: inherit;
   }
 }
 

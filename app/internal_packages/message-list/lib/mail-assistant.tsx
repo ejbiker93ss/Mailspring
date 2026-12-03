@@ -59,6 +59,7 @@ import {
 import { mailAssistantDraftHTML } from './mail-assistant-draft';
 
 const snarkdown = require('snarkdown');
+const TURN_TIMEOUT_MS = 120_000;
 
 interface DisplayMessage extends AssistantChatMessage {
   id: string;
@@ -112,17 +113,20 @@ function markdownHTML(markdown: string) {
   });
 }
 
-const AssistantMarkdown = ({ content }: { content: string }) => (
-  <div
-    className="mail-assistant-markdown"
-    dangerouslySetInnerHTML={{ __html: markdownHTML(content) }}
-  />
-);
+const AssistantMarkdown = ({ content }: { content: string }) => {
+  const html = markdownHTML(content);
+  return html.trim() ? (
+    <div className="mail-assistant-markdown" dangerouslySetInnerHTML={{ __html: html }} />
+  ) : (
+    <div className="mail-assistant-markdown">{content}</div>
+  );
+};
 
 interface State {
   hasAPIKey: boolean;
   attachments: AssistantAttachment[];
   conversationId?: string;
+  copyFeedback?: { messageId: string; copied: boolean };
   conversations: MailAssistantConversation[];
   historyOpen: boolean;
   loading: boolean;
@@ -145,6 +149,7 @@ export default class MailAssistant extends React.Component<Record<string, never>
   _abortController?: AbortController;
   _lastSentAttachments: AssistantAttachment[] = [];
   _promptRef = React.createRef<HTMLTextAreaElement>();
+  _messagesRef = React.createRef<HTMLDivElement>();
 
   state: State = {
     hasAPIKey: false,
@@ -179,12 +184,20 @@ export default class MailAssistant extends React.Component<Record<string, never>
   }
 
   componentWillUnmount() {
+    this._sendGeneration += 1;
     this._abortController?.abort();
     if (this._unsubscribe) this._unsubscribe();
     this._draftLifecycleUnsubscribers.forEach((unsubscribe) => unsubscribe());
   }
 
-  componentDidUpdate(_prevProps: Record<string, never>, prevState: State) {
+  getSnapshotBeforeUpdate(_prevProps: Record<string, never>, prevState: State) {
+    const messages = this._messagesRef.current;
+    if (!messages || prevState.messages === this.state.messages) return false;
+    return messages.scrollHeight - messages.scrollTop - messages.clientHeight < 48;
+  }
+
+  componentDidUpdate(_prevProps: Record<string, never>, prevState: State, followReply: boolean) {
+    if (followReply) this._scrollToLatest();
     if (prevState.pendingActions === this.state.pendingActions) return;
     this.state.pendingActions
       .filter(
@@ -207,6 +220,24 @@ export default class MailAssistant extends React.Component<Record<string, never>
 
   _openSettings = () => Actions.switchPreferencesTab('AI Assistant');
 
+  _scrollToLatest = () => {
+    const messages = this._messagesRef.current;
+    if (messages) messages.scrollTop = messages.scrollHeight;
+  };
+
+  _copyReply = (messageId: string, event: React.MouseEvent<HTMLButtonElement>) => {
+    const text = event.currentTarget
+      .closest('.mail-assistant-message')
+      ?.querySelector<HTMLElement>('.mail-assistant-markdown')?.innerText;
+    if (!text?.trim()) return;
+    try {
+      require('@electron/remote').clipboard.writeText(text.trim());
+      this.setState({ copyFeedback: { messageId, copied: true } });
+    } catch {
+      this.setState({ copyFeedback: { messageId, copied: false } });
+    }
+  };
+
   _toggleHistory = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     this.setState((state) => ({
@@ -219,12 +250,14 @@ export default class MailAssistant extends React.Component<Record<string, never>
     event?.stopPropagation();
     this._sendGeneration += 1;
     this._abortController?.abort();
+    this._abortController = undefined;
     saveMailAssistantDraft('');
     this._aliases = emptyAliasMap();
     this._lastSentAttachments = [];
     this.setState({
       attachments: [],
       conversationId: undefined,
+      copyFeedback: undefined,
       historyOpen: false,
       loading: false,
       messages: [],
@@ -234,9 +267,15 @@ export default class MailAssistant extends React.Component<Record<string, never>
   };
 
   _stop = () => {
+    if (!this._abortController) return;
+    this._cancelRequest(localized('Response stopped.'));
+  };
+
+  _cancelRequest = (message: string) => {
     this._sendGeneration += 1;
     this._abortController?.abort();
-    this.setState({ loading: false });
+    this._abortController = undefined;
+    this._showRequestError(message);
   };
 
   _persist = (messages: DisplayMessage[], pendingActions: PendingAction[]) => {
@@ -265,6 +304,7 @@ export default class MailAssistant extends React.Component<Record<string, never>
   _openConversation = (conversation: MailAssistantConversation) => {
     this._sendGeneration += 1;
     this._abortController?.abort();
+    this._abortController = undefined;
     this._lastSentAttachments = [];
     const aliases = emptyAliasMap();
     Object.entries(conversation.aliases || {}).forEach(([alias, email]) => {
@@ -273,15 +313,19 @@ export default class MailAssistant extends React.Component<Record<string, never>
     });
     this._aliases = aliases;
     this._redactPersonalInfo = conversation.redactPersonalInfo !== false;
-    this.setState({
-      attachments: [],
-      conversationId: conversation.id,
-      historyOpen: false,
-      loading: false,
-      messages: conversation.messages,
-      pendingActions: conversation.actions,
-      prompt: '',
-    });
+    this.setState(
+      {
+        attachments: [],
+        conversationId: conversation.id,
+        copyFeedback: undefined,
+        historyOpen: false,
+        loading: false,
+        messages: conversation.messages,
+        pendingActions: conversation.actions,
+        prompt: '',
+      },
+      this._scrollToLatest
+    );
   };
 
   _deleteConversation = (event: React.MouseEvent, id: string) => {
@@ -401,13 +445,19 @@ export default class MailAssistant extends React.Component<Record<string, never>
 
   _ask = async (requestedPrompt?: string, retry = false) => {
     const prompt = (requestedPrompt || this.state.prompt).trim();
-    if (!prompt || this.state.loading) return;
+    if (!prompt || this._abortController) return;
+    const generation = ++this._sendGeneration;
+    const controller = new AbortController();
+    this._abortController = controller;
+    this.setState({ loading: true });
 
-    const config = await resolveMailAssistantProviderConfig();
-    if (!providerConfigurationIsReady(config)) {
-      this.setState({ hasAPIKey: false });
-      return;
-    }
+    const deadline = setTimeout(() => {
+      if (generation !== this._sendGeneration) return;
+      this._cancelRequest(
+        localized('The assistant took too long. Try again or narrow your request.')
+      );
+    }, TURN_TIMEOUT_MS);
+    controller.signal.addEventListener('abort', () => clearTimeout(deadline), { once: true });
 
     const sentAttachments = retry ? [...this._lastSentAttachments] : [...this.state.attachments];
     const nextMessage: DisplayMessage = {
@@ -424,13 +474,17 @@ export default class MailAssistant extends React.Component<Record<string, never>
       ? this.state.messages.filter((message) => !message.error)
       : [...this.state.messages, nextMessage];
     this._lastSentAttachments = sentAttachments;
-    const generation = ++this._sendGeneration;
-    this._abortController?.abort();
-    this._abortController = new AbortController();
-    saveMailAssistantDraft('');
-    this.setState({ attachments: [], messages: displayMessages, prompt: '', loading: true });
+    this.setState(
+      {
+        attachments: retry ? this.state.attachments : [],
+        messages: displayMessages,
+        prompt: retry ? this.state.prompt : '',
+      },
+      this._scrollToLatest
+    );
 
     try {
+      if (!retry) saveMailAssistantDraft('');
       let threadContext: string;
       let aliases: MailAssistantAliasMap = emptyAliasMap();
       const redactPersonalInfo = AppEnv.config.get(REDACT_PERSONAL_INFO_CONFIG_KEY) !== false;
@@ -460,6 +514,12 @@ export default class MailAssistant extends React.Component<Record<string, never>
           prompt
         );
 
+      const config = await resolveMailAssistantProviderConfig();
+      if (generation !== this._sendGeneration) return;
+      if (!providerConfigurationIsReady(config)) {
+        throw new Error(localized('Check your AI provider settings, then retry.'));
+      }
+
       const response = await askMailAssistant({
         apiKey: config.apiKey,
         model: config.model,
@@ -477,7 +537,7 @@ export default class MailAssistant extends React.Component<Record<string, never>
         redactPersonalInfo,
         aliases,
         attachments: sentAttachments,
-        signal: this._abortController.signal,
+        signal: controller.signal,
         defaultAccountId: focusedAccountId,
         defaultAccountLabel: focusedAccount && (focusedAccount.emailAddress || focusedAccount.name),
         allowAllAccounts,
@@ -492,43 +552,50 @@ export default class MailAssistant extends React.Component<Record<string, never>
       const assistantText =
         response.text ||
         (toolCalls.length ? localized('I prepared the following action for review.') : '');
-      this.setState((state) => {
-        const assistantMessageId = `assistant-${Date.now()}`;
-        const messages = assistantText
-          ? [
-              ...state.messages,
-              {
-                id: assistantMessageId,
-                role: 'assistant' as const,
-                content: assistantText,
-              },
-            ]
-          : state.messages;
-        const pendingActions = [
-          ...state.pendingActions,
-          ...toolCalls.map((action) => ({
-            ...action,
-            afterMessageId: assistantMessageId,
-          })),
-        ];
-        setTimeout(() => this._persist(messages, pendingActions), 0);
-        return { loading: false, messages, pendingActions };
-      });
+      if (!assistantText) {
+        throw new Error(
+          localized('The AI provider returned no reply. Try again or rephrase your request.')
+        );
+      }
+      this.setState(
+        (state) => {
+          const assistantMessageId = `assistant-${Date.now()}`;
+          const messages = [
+            ...state.messages,
+            { id: assistantMessageId, role: 'assistant' as const, content: assistantText },
+          ];
+          const pendingActions = [
+            ...state.pendingActions,
+            ...toolCalls.map((action) => ({
+              ...action,
+              afterMessageId: assistantMessageId,
+            })),
+          ];
+          return { loading: false, messages, pendingActions };
+        },
+        () => {
+          if (generation === this._sendGeneration) {
+            this._persist(this.state.messages, this.state.pendingActions);
+          }
+        }
+      );
     } catch (error) {
       if (generation !== this._sendGeneration) return;
-      this.setState((state) => ({
-        loading: false,
-        messages: [
-          ...state.messages,
-          {
-            id: `error-${Date.now()}`,
-            role: 'assistant',
-            content: error.message || String(error),
-            error: true,
-          },
-        ],
-      }));
+      this._showRequestError(error.message || String(error));
+    } finally {
+      clearTimeout(deadline);
+      if (this._abortController === controller) this._abortController = undefined;
     }
+  };
+
+  _showRequestError = (content: string) => {
+    this.setState((state) => ({
+      loading: false,
+      messages: [
+        ...state.messages,
+        { id: `error-${Date.now()}`, role: 'assistant', content, error: true },
+      ],
+    }));
   };
 
   _submit = (event?: React.FormEvent) => {
@@ -932,7 +999,7 @@ export default class MailAssistant extends React.Component<Record<string, never>
                 )}
               </div>
             )}
-            <div className="mail-assistant-messages" aria-live="polite">
+            <div className="mail-assistant-messages" ref={this._messagesRef} aria-live="polite">
               {this.state.messages.length === 0 && (
                 <div className="mail-assistant-welcome">
                   <span className="mail-assistant-sparkle-mark">
@@ -978,12 +1045,41 @@ export default class MailAssistant extends React.Component<Record<string, never>
                   >
                     {message.role === 'assistant' ? (
                       <>
-                        <AssistantMarkdown content={message.content} />
-                        {message.error && (
-                          <button type="button" className="btn" onClick={this._retry}>
-                            {localized('Retry')}
-                          </button>
+                        {message.error ? (
+                          message.content
+                        ) : (
+                          <AssistantMarkdown content={message.content} />
                         )}
+                        {!message.error && (
+                          <div className="mail-assistant-reply-actions">
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={(event) => this._copyReply(message.id, event)}
+                            >
+                              {this.state.copyFeedback?.messageId === message.id &&
+                              this.state.copyFeedback.copied
+                                ? localized('Copied')
+                                : localized('Copy reply')}
+                            </button>
+                            {this.state.copyFeedback?.messageId === message.id &&
+                              !this.state.copyFeedback.copied && (
+                                <span>
+                                  {localized(
+                                    'Could not copy. You can select the reply text instead.'
+                                  )}
+                                </span>
+                              )}
+                          </div>
+                        )}
+                        {message.error &&
+                          message === this.state.messages[this.state.messages.length - 1] && (
+                            <div className="mail-assistant-reply-actions">
+                              <button type="button" className="btn" onClick={this._retry}>
+                                {localized('Retry')}
+                              </button>
+                            </div>
+                          )}
                       </>
                     ) : (
                       <>
@@ -1060,7 +1156,11 @@ export default class MailAssistant extends React.Component<Record<string, never>
                     this.setState({ prompt: event.target.value });
                   }}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !event.shiftKey) {
+                    if (
+                      event.key === 'Enter' &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing
+                    ) {
                       event.preventDefault();
                       this._submit();
                     }
