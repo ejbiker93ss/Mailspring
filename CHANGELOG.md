@@ -1,5 +1,13 @@
 # SummerMail Changelog
 
+## 1.23.117 (12/7/2026)
+
+- Keep SmarterMail replies linked when the original was just archived, and allow sending when the original is gone.
+- Preserve local SmarterMail drafts during sync and restore drafts still awaiting cleanup.
+- Keep read and move actions working while SmarterMail assigns a new message ID.
+- Recover from brief outages and expired sign-ins, and sync folders with more than 20,000 messages.
+- Keep the draft and ask you to check Sent when SmarterMail cannot confirm delivery.
+
 ## 1.23.116 (12/3/2026)
 
 - Show a reply, a proposal, or a retryable error when Ask SummerMail finishes.

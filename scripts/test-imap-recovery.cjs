@@ -1,8 +1,11 @@
-// Native regression tests using isolated SQLite profiles and a loopback IMAP server.
+// Native regression tests using isolated SQLite profiles and loopback IMAP and SmarterMail servers.
 const fs = require('fs'), cp = require('child_process'), path = require('path'), net = require('net');
+const {createSmarterMailMock} = require('./smartermail-mock-server.cjs');
 const root = path.resolve(__dirname, '..'), cwd = path.join(root, 'mailsync/Windows');
 const scratch = fs.mkdtempSync(path.join(root, '.tmp/imap-recovery-'));
-const env = {...process.env, PATH: [path.join(cwd, 'Release'), path.join(root, 'mailsync/vcpkg_installed/x86-windows/bin'),
+// Windows may call it Path. Passing both spellings would keep the old value.
+const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PATH'));
+const env = {...inherited, PATH: [path.join(cwd, 'Release'), path.join(root, 'mailsync/Vendor/libetpan/third-party/lib'), path.join(root, 'mailsync/vcpkg_installed/x86-windows/bin'),
   path.join(root, 'mailsync/Vendor/mailcore2/build-windows/MailCore2/MailCore2/Release'), process.env.PATH].join(';')};
 function build(name) {
   const lines = fs.readFileSync(path.join(cwd, 'Release/mailsync.tlog/CL.command.1.tlog'), 'utf16le').split(/\r?\n/);
@@ -21,12 +24,12 @@ function build(name) {
   cp.execFileSync('link.exe', ['@' + path.join(scratch, 'link.rsp')], {cwd, stdio: 'inherit'});
   return exe;
 }
-function run(exe, args) {
+function run(exe, args, timeout = 20000) {
   return new Promise((resolve, reject) => {
     const profile = fs.mkdtempSync(path.join(scratch, 'profile-'));
-    const child = cp.spawn(exe, args, {cwd, env: {...env, CONFIG_DIR_PATH: profile}});
+    const child = cp.spawn(exe, args, {cwd, env: {...env, CONFIG_DIR_PATH: profile, SUMMERMAIL_TEST_SMARTERMAIL_HTTP: '1'}});
     let output = ''; child.stdout.on('data', x => output += x); child.stderr.on('data', x => output += x);
-    const timer = setTimeout(() => {child.kill(); reject(new Error('Test timed out'));}, 20000);
+    const timer = setTimeout(() => {child.kill(); reject(new Error('Test timed out'));}, timeout);
     child.on('exit', code => {clearTimeout(timer); if (code) reject(new Error(`Exit ${code}: ${output}`)); else {console.log(output.split('\n').filter(x => x.startsWith('PASS:')).join('\n')); resolve();}});
   });
 }
@@ -72,6 +75,12 @@ async function serverCase(exe, mode) {
   } catch (e) {console.error('IMAP commands:', commands); throw e;}
   finally {for (const s of sockets) s.destroy(); server.close();}
 }
+async function smarterMailCase(exe) {
+  const server = createSmarterMailMock();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {await run(exe, [String(server.address().port)], 300000);}
+  finally {server.closeAllConnections(); server.close();}
+}
 (async () => {
   await run(build('smartermail-thread-repair-test'), []);
   await run(build('reply-headers-test'), []);
@@ -79,4 +88,5 @@ async function serverCase(exe, mode) {
   const exe = build('imap-move-recovery-test');
   await serverCase(exe, 'partial'); await serverCase(exe, 'copy'); await serverCase(exe, 'noop');
   await serverCase(exe, 'stale'); await serverCase(exe, 'stale-no-mid');
+  await smarterMailCase(build('smartermail-sync-test'));
 })().catch(e => {console.error(e); process.exitCode=1;});

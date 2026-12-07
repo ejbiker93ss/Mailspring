@@ -186,6 +186,18 @@ export class SendDraftTask extends Task {
       errorDetail = localized(
         'Check your Sent folder before trying again to avoid sending it twice.'
       );
+    } else if (key === 'smartermail-send-offline') {
+      errorMessage = localized('SummerMail could not reach the SmarterMail server.');
+      errorDetail = localized(
+        'This message was not sent. Check your internet connection and try again.'
+      );
+    } else if (key?.startsWith('smartermail-')) {
+      // Every other SmarterMail failure happens before the server accepts the message.
+      errorMessage = localized('SmarterMail did not send this message.');
+      errorDetail = localized(
+        'Your draft is saved. Try sending it again in a moment.\n\nDetails: %@',
+        debuginfo || key
+      );
     } else if (key === 'send-failed') {
       errorMessage = localized(
         `Sorry, SummerMail was unable to deliver this message: %@`,
