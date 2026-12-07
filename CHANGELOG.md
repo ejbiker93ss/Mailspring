@@ -1,5 +1,9 @@
 # SummerMail Changelog
 
+## 1.23.118 (12/7/2026)
+
+- Restore the SMTP authentication libraries needed to send mail from IMAP accounts on Windows.
+
 ## 1.23.117 (12/7/2026)
 
 - Keep SmarterMail replies linked when the original was just archived, and allow sending when the original is gone.

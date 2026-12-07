@@ -488,7 +488,9 @@ async function createRpmInstaller() {
 
 async function main() {
   if (platform === 'win32') {
-    require('./verify-windows-mailsync')(appDir);
+    const verifyWindowsMailsync = require('./verify-windows-mailsync');
+    verifyWindowsMailsync.stageSaslPlugins(appDir, rootDir);
+    verifyWindowsMailsync(appDir);
   }
   await runPackager();
 
